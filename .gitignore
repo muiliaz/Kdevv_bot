@@ -1,0 +1,15 @@
+node_modules/
+dist/
+build/
+coverage/
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+apps/server/generated/
+apps/webapp/.vite/
+.claude/
+.vscode/
+.idea/
+*.tsbuildinfo

@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - run: npm ci
+
+      - run: npm run build:shared
+
+      # Type-checked code (server build, Jest via ts-jest) needs the Prisma
+      # Client types generated from schema.prisma — no live database required.
+      - run: npm run prisma:generate
+
+      - run: npm run test --workspace apps/server
+
+      - run: npm run typecheck --workspace apps/webapp
+
+      - run: npm run build:server
+
+      - run: npm run build:webapp

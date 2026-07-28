@@ -1,0 +1,205 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Tariff {
+  basic
+  pro
+  enterprise
+}
+
+enum SubscriptionStatus {
+  trialing
+  active
+  past_due
+  canceled
+}
+
+enum BusinessMemberRole {
+  owner
+  staff
+}
+
+enum BookingStatus {
+  confirmed
+  canceled
+  completed
+  no_show
+}
+
+/// Один бизнес = один независимый арендатор (tenant). Все дочерние
+/// таблицы ссылаются на businessId и должны фильтроваться по нему
+/// на уровне каждого запроса — это единственная граница изоляции.
+model Business {
+  id        String   @id @default(uuid())
+  slug      String   @unique
+  name      String
+  timezone  String   @default("Europe/Moscow")
+  createdAt DateTime @default(now())
+
+  ownerTelegramId BigInt
+
+  tariff                 Tariff              @default(basic)
+  subscriptionStatus     SubscriptionStatus  @default(trialing)
+  subscriptionExpiresAt  DateTime
+
+  /// [Pro] Minimum gap enforced between bookings. Always 0 for Basic —
+  /// AvailabilityService/BusinessService both re-check the tariff server-side
+  /// rather than trusting this column alone, so downgrading a business can't
+  /// leave a stale Pro-only value in effect.
+  bufferMinutes Int @default(0)
+
+  members            BusinessMember[]
+  services           Service[]
+  scheduleSlots      ScheduleSlot[]
+  scheduleExceptions ScheduleException[]
+  clients            Client[]
+  bookings           Booking[]
+  calendarIntegrations CalendarIntegration[]
+  domainEvents       DomainEvent[]
+
+  @@map("businesses")
+}
+
+/// Basic использует только role=owner (одна запись на бизнес).
+/// Таблица существует уже сейчас, чтобы поддержка нескольких
+/// сотрудников с ролями в будущем не требовала миграции схемы.
+model BusinessMember {
+  id         String              @id @default(uuid())
+  businessId String
+  business   Business            @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  telegramId BigInt
+  role       BusinessMemberRole  @default(owner)
+  createdAt  DateTime            @default(now())
+
+  @@unique([businessId, telegramId])
+  @@map("business_members")
+}
+
+model Service {
+  id              String   @id @default(uuid())
+  businessId      String
+  business        Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  name            String
+  durationMinutes Int
+  price           Float
+  isActive        Boolean  @default(true)
+  sortOrder       Int      @default(0)
+  createdAt       DateTime @default(now())
+
+  bookings Booking[]
+
+  @@index([businessId])
+  @@map("services")
+}
+
+/// Регулярное расписание по дням недели. Несколько строк на один
+/// day_of_week моделируют перерывы (например 09:00-13:00 и 14:00-18:00).
+model ScheduleSlot {
+  id         String   @id @default(uuid())
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  dayOfWeek  Int // 0 = воскресенье .. 6 = суббота
+  startTime  String // "HH:mm"
+  endTime    String // "HH:mm"
+
+  @@index([businessId, dayOfWeek])
+  @@map("schedule_slots")
+}
+
+/// Точечные исключения из регулярного расписания: выходной день или
+/// изменённые часы работы на конкретную дату (праздники, отгулы).
+model ScheduleException {
+  id              String   @id @default(uuid())
+  businessId      String
+  business        Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  date            DateTime @db.Date
+  isClosed        Boolean  @default(true)
+  customStartTime String?
+  customEndTime   String?
+
+  @@unique([businessId, date])
+  @@map("schedule_exceptions")
+}
+
+/// Клиенты изолированы по businessId: один и тот же telegram-пользователь,
+/// записавшийся к двум разным бизнесам, — это две разные строки.
+model Client {
+  id         String   @id @default(uuid())
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  /// Null for clients the owner adds manually (phone/walk-in bookings) — they
+  /// never opened the Mini App, so there is no Telegram identity to key on.
+  telegramId BigInt?
+  name       String
+  phone      String
+  createdAt  DateTime @default(now())
+
+  bookings Booking[]
+
+  @@unique([businessId, telegramId])
+  @@index([businessId])
+  @@map("clients")
+}
+
+model Booking {
+  id         String        @id @default(uuid())
+  businessId String
+  business   Business      @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  serviceId  String
+  service    Service       @relation(fields: [serviceId], references: [id])
+  clientId   String
+  client     Client        @relation(fields: [clientId], references: [id])
+
+  startAt DateTime
+  endAt   DateTime
+  status  BookingStatus @default(confirmed)
+
+  createdAt  DateTime  @default(now())
+  canceledAt DateTime?
+
+  @@index([businessId, startAt])
+  @@map("bookings")
+}
+
+/// [Pro] Синхронизация с Google Calendar. GoogleCalendarProvider ищет строку
+/// с provider="google" и syncEnabled=true для businessId; если её нет —
+/// ведёт себя как no-op, так что Basic ничего не замечает.
+model CalendarIntegration {
+  id                    String    @id @default(uuid())
+  businessId            String
+  business              Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  provider              String // "google" и т.д.
+  accessToken           String?
+  refreshToken          String?
+  accessTokenExpiresAt  DateTime?
+  externalCalendarId    String?
+  syncEnabled           Boolean   @default(false)
+  lastSyncedAt          DateTime?
+  createdAt             DateTime  @default(now())
+
+  @@unique([businessId, provider])
+  @@index([businessId])
+  @@map("calendar_integrations")
+}
+
+/// [Enterprise] Outbox доменных событий. BookingService пишет сюда
+/// booking.created/canceled и т.д.; будущий AutomationModule сможет
+/// подписаться на эти записи (webhooks, CRM-интеграции, отчёты),
+/// не трогая код бронирования.
+model DomainEvent {
+  id         String   @id @default(uuid())
+  businessId String
+  business   Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  type       String
+  payload    Json
+  createdAt  DateTime @default(now())
+
+  @@index([businessId, type])
+  @@map("domain_events")
+}

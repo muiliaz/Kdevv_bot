@@ -1,0 +1,25 @@
+{
+  "name": "kbot",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev:server": "npm run start:dev --workspace apps/server",
+    "dev:webapp": "npm run dev --workspace apps/webapp",
+    "build:shared": "npm run build --workspace packages/shared",
+    "build:server": "npm run build --workspace apps/server",
+    "build:webapp": "npm run build --workspace apps/webapp",
+    "build": "npm run build:shared && npm run build:server && npm run build:webapp",
+    "prisma:generate": "npm run prisma:generate --workspace apps/server",
+    "prisma:migrate": "npm run prisma:migrate --workspace apps/server",
+    "prisma:seed": "npm run prisma:seed --workspace apps/server",
+    "docker:up": "docker compose up -d",
+    "docker:down": "docker compose down"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
